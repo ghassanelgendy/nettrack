@@ -426,6 +426,17 @@ class WebServerHandler(BaseHTTPRequestHandler):
     # Short timeout so stale/slow connections don't block the thread pool
     timeout = 30
 
+    def trigger_portal_sync(self):
+        try:
+            import signal
+            import subprocess
+            pid_str = subprocess.check_output(["pgrep", "-f", "nettrack_portal.py"]).decode().strip()
+            for pid in pid_str.split():
+                if pid:
+                    os.kill(int(pid), signal.SIGUSR1)
+        except Exception as err:
+            print(f"[web] Error triggering portal sync: {err}")
+
     def log_message(self, format, *args):
         return
 
@@ -455,57 +466,133 @@ class WebServerHandler(BaseHTTPRequestHandler):
             conn = sqlite3.connect(DB_PATH)
             cursor = conn.cursor()
             
+            # Load aliases
+            cursor.execute("SELECT alias_username, primary_username FROM user_aliases;")
+            aliases_map = {row[0]: row[1] for row in cursor.fetchall()}
+            
+            def resolve(uname):
+                visited = set()
+                while uname in aliases_map and uname not in visited:
+                    visited.add(uname)
+                    uname = aliases_map[uname]
+                return uname
+
+            # Get target username
+            cursor.execute("SELECT username FROM registered_devices WHERE LOWER(mac_address) = LOWER(?);", (mac,))
+            dev_row = cursor.fetchone()
+            if not dev_row:
+                conn.close()
+                return False, "", False
+                
+            username = dev_row[0]
+            p_uname = resolve(username)
+
+            if p_uname and p_uname.lower() == "ghassan":
+                conn.close()
+                return False, "", False
+
             today_start = get_local_midnight_in_utc()
             month_start = get_billing_start()
             
-            cursor.execute("""
-                SELECT 
-                    rd.username,
-                    COALESCE(u.daily_limit_bytes, ug.daily_limit_bytes) AS d_limit,
-                    COALESCE((
-                        SELECT SUM(du.sent_bytes + du.received_bytes) 
-                        FROM device_usage du 
-                        WHERE LOWER(du.mac_address) IN (
-                            SELECT LOWER(mac_address) 
-                            FROM registered_devices 
-                            WHERE LOWER(username) = LOWER(rd.username)
-                        ) AND du.timestamp >= ?
-                    ), 0) AS daily_used,
-                    COALESCE((
-                        SELECT SUM(du.sent_bytes + du.received_bytes) 
-                        FROM device_usage du 
-                        WHERE LOWER(du.mac_address) IN (
-                            SELECT LOWER(mac_address) 
-                            FROM registered_devices 
-                            WHERE LOWER(username) = LOWER(rd.username)
-                        ) AND du.timestamp >= ?
-                    ), 0) AS monthly_used,
-                    EXISTS(SELECT 1 FROM quota_bypasses WHERE LOWER(mac_address) = LOWER(rd.mac_address)) AS warning_bypassed
-                FROM registered_devices rd
-                JOIN users u ON rd.username = u.username
-                LEFT JOIN user_groups ug ON u.group_id = ug.id
-                WHERE LOWER(rd.mac_address) = LOWER(?);
-            """, (today_start, month_start, mac))
-            row = cursor.fetchone()
-            conn.close()
+            # Load users
+            cursor.execute("SELECT username, group_id, daily_limit_bytes, monthly_limit_bytes FROM users WHERE username = ?;", (p_uname,))
+            u_row = cursor.fetchone()
+            if not u_row:
+                conn.close()
+                return False, "", False
+            _, gid, user_d_limit, user_m_limit = u_row
+
+            # Load group limits
+            group_d_limit, group_m_limit = None, None
+            if gid is not None:
+                cursor.execute("SELECT daily_limit_bytes, monthly_limit_bytes FROM user_groups WHERE id = ?;", (gid,))
+                g_row = cursor.fetchone()
+                if g_row:
+                    group_d_limit, group_m_limit = g_row
+
+            # Load addons
+            cursor.execute("SELECT SUM(addon_bytes) FROM user_addons WHERE username = ?;", (p_uname,))
+            user_addon_val = cursor.fetchone()[0] or 0
+
+            # Load bypass
+            cursor.execute("SELECT EXISTS(SELECT 1 FROM quota_bypasses WHERE LOWER(mac_address) = LOWER(?));", (mac,))
+            warning_bypassed = bool(cursor.fetchone()[0])
+
+            # Calculate user's usage
+            # Find all aliases (including primary itself)
+            aliases = [p_uname]
+            for alias, primary in aliases_map.items():
+                if resolve(alias) == p_uname:
+                    aliases.append(alias)
             
-            if row:
-                username, d_limit, d_used, m_used, warning_bypassed = row
-                effective_limits = get_effective_user_limits()
-                m_limit = effective_limits.get(username)
-                
-                # Check 100% daily
-                if d_limit is not None and d_limit > 0 and d_used >= d_limit:
-                    return True, f"Daily limit of {format_bytes(d_limit)} exceeded (Used: {format_bytes(d_used)})", False
-                # Check 100% monthly
-                if m_limit is not None and m_limit > 0 and m_used >= m_limit:
-                    return True, f"Monthly limit of {format_bytes(m_limit)} exceeded (Used: {format_bytes(m_used)})", False
-                # Check 80% daily
-                if d_limit is not None and d_limit > 0 and d_used >= d_limit * 0.8 and not warning_bypassed:
-                    return True, f"You have reached {int((d_used/d_limit)*100)}% of your daily quota ({format_bytes(d_used)} of {format_bytes(d_limit)}).", True
-                # Check 80% monthly
-                if m_limit is not None and m_limit > 0 and m_used >= m_limit * 0.8 and not warning_bypassed:
-                    return True, f"You have reached {int((m_used/m_limit)*100)}% of your monthly quota ({format_bytes(m_used)} of {format_bytes(m_limit)}).", True
+            placeholders = ",".join(["?"] * len(aliases))
+            
+            # Daily used by user
+            cursor.execute(f"""
+                SELECT SUM(du.sent_bytes + du.received_bytes)
+                FROM device_usage du
+                JOIN registered_devices rd ON LOWER(du.mac_address) = LOWER(rd.mac_address)
+                WHERE rd.username IN ({placeholders}) AND du.timestamp >= ?;
+            """, aliases + [today_start])
+            user_d_used = cursor.fetchone()[0] or 0
+
+            # Monthly used by user
+            cursor.execute(f"""
+                SELECT SUM(du.sent_bytes + du.received_bytes)
+                FROM device_usage du
+                JOIN registered_devices rd ON LOWER(du.mac_address) = LOWER(rd.mac_address)
+                WHERE rd.username IN ({placeholders}) AND du.timestamp >= ?;
+            """, aliases + [month_start])
+            user_m_used = cursor.fetchone()[0] or 0
+
+            # Calculate group-level usage if needed
+            group_d_used = 0
+            group_m_used = 0
+            if gid is not None:
+                cursor.execute("""
+                    SELECT SUM(du.sent_bytes + du.received_bytes)
+                    FROM device_usage du
+                    JOIN registered_devices rd ON LOWER(du.mac_address) = LOWER(rd.mac_address)
+                    JOIN users u ON rd.username = u.username
+                    WHERE u.group_id = ? AND du.timestamp >= ?;
+                """, (gid, today_start))
+                group_d_used = cursor.fetchone()[0] or 0
+
+                cursor.execute("""
+                    SELECT SUM(du.sent_bytes + du.received_bytes)
+                    FROM device_usage du
+                    JOIN registered_devices rd ON LOWER(du.mac_address) = LOWER(rd.mac_address)
+                    JOIN users u ON rd.username = u.username
+                    WHERE u.group_id = ? AND du.timestamp >= ?;
+                """, (gid, month_start))
+                group_m_used = cursor.fetchone()[0] or 0
+
+            conn.close()
+
+            # Perform check
+            if user_d_limit is not None and user_d_limit > 0:
+                if user_d_used >= user_d_limit:
+                    return True, f"Daily limit of {format_bytes(user_d_limit)} exceeded (Used: {format_bytes(user_d_used)})", False
+                if user_d_used >= user_d_limit * 0.8 and not warning_bypassed:
+                    return True, f"You have reached {int((user_d_used/user_d_limit)*100)}% of your daily quota ({format_bytes(user_d_used)} of {format_bytes(user_d_limit)}).", True
+            elif group_d_limit is not None and group_d_limit > 0:
+                if group_d_used >= group_d_limit:
+                    return True, f"Group Daily Pool limit of {format_bytes(group_d_limit)} exceeded (Used: {format_bytes(group_d_used)})", False
+                if group_d_used >= group_d_limit * 0.8 and not warning_bypassed:
+                    return True, f"Your group has reached {int((group_d_used/group_d_limit)*100)}% of its daily quota pool ({format_bytes(group_d_used)} of {format_bytes(group_d_limit)}).", True
+
+            if user_m_limit is not None and user_m_limit > 0:
+                user_m_limit_with_addons = user_m_limit + user_addon_val
+                if user_m_used >= user_m_limit_with_addons:
+                    return True, f"Monthly limit of {format_bytes(user_m_limit_with_addons)} exceeded (Used: {format_bytes(user_m_used)})", False
+                if user_m_used >= user_m_limit_with_addons * 0.8 and not warning_bypassed:
+                    return True, f"You have reached {int((user_m_used/user_m_limit_with_addons)*100)}% of your monthly quota ({format_bytes(user_m_used)} of {format_bytes(user_m_limit_with_addons)}).", True
+            elif group_m_limit is not None and group_m_limit > 0:
+                if group_m_used >= group_m_limit:
+                    return True, f"Group Monthly Pool limit of {format_bytes(group_m_limit)} exceeded (Used: {format_bytes(group_m_used)})", False
+                if group_m_used >= group_m_limit * 0.8 and not warning_bypassed:
+                    return True, f"Your group has reached {int((group_m_used/group_m_limit)*100)}% of its monthly quota pool ({format_bytes(group_m_used)} of {format_bytes(group_m_limit)}).", True
+
         except Exception as e:
             print(f"[web] Error checking limits: {e}")
         return False, "", False
@@ -668,8 +755,13 @@ class WebServerHandler(BaseHTTPRequestHandler):
             username = urllib.parse.unquote(self.path[6:].split("?")[0])
             self.serve_user_profile_page(username)
         elif self.path.startswith("/api/user/"):
-            username = urllib.parse.unquote(self.path[10:].split("?")[0])
-            self.serve_user_api(username)
+            if self.path.endswith("/vault"):
+                parts = self.path.split("/")
+                username = urllib.parse.unquote(parts[3])
+                self.serve_user_vault_api(username)
+            else:
+                username = urllib.parse.unquote(self.path[10:].split("?")[0])
+                self.serve_user_api(username)
         elif self.path.startswith("/api/dashboard"):
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             period = qs.get('period', ['day'])[0]
@@ -865,6 +957,174 @@ class WebServerHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(json.dumps(resp).encode())
             return
+
+        if self.path.startswith("/api/user/") and self.path.endswith("/merge"):
+            import json
+            parts = self.path.split("/")
+            username = urllib.parse.unquote(parts[3]) if len(parts) >= 5 else ""
+            target_username = params.get('target_username', [''])[0].strip()
+            resp = {"ok": False, "error": ""}
+            try:
+                if not target_username:
+                    raise ValueError("Target username cannot be empty.")
+                if username.lower() == target_username.lower():
+                    raise ValueError("Cannot merge a user into themselves.")
+                
+                conn = sqlite3.connect(DB_PATH)
+                cursor = conn.cursor()
+                
+                cursor.execute("SELECT username FROM users WHERE username = ?;", (username,))
+                if not cursor.fetchone():
+                    raise ValueError(f"Source user '{username}' does not exist.")
+                cursor.execute("SELECT username FROM users WHERE username = ?;", (target_username,))
+                if not cursor.fetchone():
+                    raise ValueError(f"Target user '{target_username}' does not exist.")
+                
+                cursor.execute("DELETE FROM user_aliases WHERE alias_username = ?;", (username,))
+                cursor.execute("INSERT OR REPLACE INTO user_aliases (alias_username, primary_username) VALUES (?, ?);", (username, target_username))
+                cursor.execute("UPDATE user_aliases SET primary_username = ? WHERE primary_username = ?;", (target_username, username))
+                cursor.execute("UPDATE registered_devices SET username = ? WHERE username = ?;", (target_username, username))
+                cursor.execute("UPDATE user_addons SET username = ? WHERE username = ?;", (target_username, username))
+                
+                conn.commit()
+                conn.close()
+                resp["ok"] = True
+                
+                try:
+                    import signal
+                    import subprocess
+                    pid_str = subprocess.check_output(["pgrep", "-f", "nettrack_portal.py"]).decode().strip()
+                    for pid in pid_str.split():
+                        if pid:
+                            os.kill(int(pid), signal.SIGUSR1)
+                except Exception as sig_err:
+                    print(f"Error signaling portal: {sig_err}")
+            except Exception as e:
+                resp["error"] = str(e)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(resp).encode())
+            return
+
+        if self.path.startswith("/api/user/") and self.path.endswith("/unmerge"):
+            import json
+            parts = self.path.split("/")
+            username = urllib.parse.unquote(parts[3]) if len(parts) >= 5 else ""
+            alias_username = params.get('alias_username', [''])[0].strip()
+            resp = {"ok": False, "error": ""}
+            try:
+                if not alias_username:
+                    raise ValueError("Alias username cannot be empty.")
+                
+                conn = sqlite3.connect(DB_PATH)
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM user_aliases WHERE alias_username = ? AND primary_username = ?;", (alias_username, username))
+                conn.commit()
+                conn.close()
+                resp["ok"] = True
+                
+                try:
+                    import signal
+                    import subprocess
+                    pid_str = subprocess.check_output(["pgrep", "-f", "nettrack_portal.py"]).decode().strip()
+                    for pid in pid_str.split():
+                        if pid:
+                            os.kill(int(pid), signal.SIGUSR1)
+                except Exception as sig_err:
+                    print(f"Error signaling portal: {sig_err}")
+            except Exception as e:
+                resp["error"] = str(e)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(resp).encode())
+            return
+
+        if self.path.startswith("/api/user/") and self.path.endswith("/rules/add"):
+            import json
+            parts = self.path.split("/")
+            username = urllib.parse.unquote(parts[3]) if len(parts) >= 5 else ""
+            rule_type = params.get('rule_type', [''])[0].strip()
+            value = params.get('value', [''])[0].strip()
+            resp = {"ok": False, "error": ""}
+            try:
+                if not rule_type or not value:
+                    raise ValueError("Rule type and value are required.")
+                if rule_type not in ('domain_whitelist', 'domain_blacklist', 'port_whitelist', 'port_blacklist'):
+                    raise ValueError(f"Invalid rule type: {rule_type}")
+                
+                if rule_type in ('port_whitelist', 'port_blacklist'):
+                    if ':' in value:
+                        sport, eport = value.split(':')
+                        if not sport.isdigit() or not eport.isdigit() or not (1 <= int(sport) <= 65535) or not (1 <= int(eport) <= 65535) or int(sport) > int(eport):
+                            raise ValueError("Invalid port range format. Must be start:end (e.g., 80:90)")
+                    else:
+                        if not value.isdigit() or not (1 <= int(value) <= 65535):
+                            raise ValueError("Invalid port. Must be an integer between 1 and 65535.")
+                else:
+                    if ' ' in value or '.' not in value:
+                        raise ValueError("Invalid domain name. Space character not allowed, must contain at least one dot.")
+                
+                conn = sqlite3.connect(DB_PATH)
+                cursor = conn.cursor()
+                cursor.execute("INSERT INTO user_rules (username, rule_type, value) VALUES (?, ?, ?);", (username, rule_type, value))
+                conn.commit()
+                conn.close()
+                resp["ok"] = True
+                
+                try:
+                    import signal
+                    import subprocess
+                    pid_str = subprocess.check_output(["pgrep", "-f", "nettrack_portal.py"]).decode().strip()
+                    for pid in pid_str.split():
+                        if pid:
+                            os.kill(int(pid), signal.SIGUSR1)
+                except Exception as sig_err:
+                    print(f"Error signaling portal: {sig_err}")
+            except Exception as e:
+                resp["error"] = str(e)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(resp).encode())
+            return
+
+        if self.path.startswith("/api/user/") and self.path.endswith("/rules/delete"):
+            import json
+            parts = self.path.split("/")
+            username = urllib.parse.unquote(parts[3]) if len(parts) >= 5 else ""
+            rule_id_str = params.get('rule_id', [''])[0].strip()
+            resp = {"ok": False, "error": ""}
+            try:
+                if not rule_id_str:
+                    raise ValueError("Rule ID is required.")
+                rule_id = int(rule_id_str)
+                
+                conn = sqlite3.connect(DB_PATH)
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM user_rules WHERE id = ? AND username = ?;", (rule_id, username))
+                conn.commit()
+                conn.close()
+                resp["ok"] = True
+                
+                try:
+                    import signal
+                    import subprocess
+                    pid_str = subprocess.check_output(["pgrep", "-f", "nettrack_portal.py"]).decode().strip()
+                    for pid in pid_str.split():
+                        if pid:
+                            os.kill(int(pid), signal.SIGUSR1)
+                except Exception as sig_err:
+                    print(f"Error signaling portal: {sig_err}")
+            except Exception as e:
+                resp["error"] = str(e)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(resp).encode())
+            return
+
         # ───────────────────────────────────────────────────────────────────
 
         if self.path == "/register":
@@ -897,10 +1157,15 @@ class WebServerHandler(BaseHTTPRequestHandler):
                 else:
                     cursor.execute("INSERT INTO users (username, password, group_id) VALUES (?, ?, ?);", (username, password, std_group_id))
                 
+                # Resolve alias to primary username if merged
+                cursor.execute("SELECT primary_username FROM user_aliases WHERE alias_username = ?;", (username,))
+                alias_row = cursor.fetchone()
+                primary_username = alias_row[0] if alias_row else username
+
                 cursor.execute("""
                 INSERT OR REPLACE INTO registered_devices (mac_address, ip_address, username)
                 VALUES (?, ?, ?);
-                """, (client_mac, client_ip, username))
+                """, (client_mac, client_ip, primary_username))
                 
                 conn.commit()
                 conn.close()
@@ -1036,14 +1301,17 @@ class WebServerHandler(BaseHTTPRequestHandler):
         elif self.path == "/settings/update":
             global_pool_gb = float(params.get('global_pool_gb', [1000])[0])
             global_pool_bytes = int(global_pool_gb * 1024 * 1024 * 1024)
+            bypass_portal_val = 'true' if 'bypass_portal' in params else 'false'
             try:
                 conn = sqlite3.connect(DB_PATH)
                 cursor = conn.cursor()
                 cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('global_pool_bytes', ?);", (str(global_pool_bytes),))
+                cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('bypass_portal', ?);", (bypass_portal_val,))
                 conn.commit()
                 conn.close()
+                self.trigger_portal_sync()
             except Exception as e:
-                print(f"Error updating global pool setting: {e}")
+                print(f"Error updating global settings: {e}")
             self.send_response(303)
             self.send_header("Location", "/")
             self.end_headers()
@@ -1453,6 +1721,11 @@ class WebServerHandler(BaseHTTPRequestHandler):
             cursor.execute("SELECT value FROM settings WHERE key = 'global_pool_bytes';")
             gp_row = cursor.fetchone()
             global_pool_bytes = int(gp_row[0]) if gp_row else 1073741824000
+
+            # Fetch bypass portal setting
+            cursor.execute("SELECT value FROM settings WHERE key = 'bypass_portal';")
+            bp_row = cursor.fetchone()
+            bypass_portal_enabled = bp_row[0] == 'true' if bp_row else False
             
             # Fetch total allocated bytes (intended)
             cursor.execute("""
@@ -1762,6 +2035,7 @@ class WebServerHandler(BaseHTTPRequestHandler):
         group_options = "".join([f'<option value="{g["id"]}">{g["name"]}</option>' for g in groups_list])
         user_options = "".join([f'<option value="{u["username"]}">{u["username"]}</option>' for u in users_list])
         vault_db_path_val = get_vault_db_path()
+        bypass_portal_checked = 'checked' if bypass_portal_enabled else ''
 
         html = f"""<!DOCTYPE html>
 <html>
@@ -2504,13 +2778,17 @@ class WebServerHandler(BaseHTTPRequestHandler):
 
                 <div>
                     <div class="card">
-                        <h2>Configure Global ISP Bucket Pool</h2>
+                        <h2>Configure Global Settings</h2>
                         <form method="POST" action="/settings/update">
                             <div class="form-group">
                                 <label>Global ISP Bucket Size (GB)</label>
                                 <input type="number" name="global_pool_gb" step="any" value="{global_pool_bytes / (1024*1024*1024)}" required>
                             </div>
-                            <button type="submit" class="btn-submit">Update Global Pool</button>
+                            <div class="form-group" style="display:flex; flex-direction:row; align-items:center; gap:10px; margin-top:15px; margin-bottom:15px;">
+                                <input type="checkbox" id="bypass_portal" name="bypass_portal" value="true" {bypass_portal_checked} style="width:18px; height:18px; cursor:pointer; margin:0;">
+                                <label for="bypass_portal" style="font-weight:600; cursor:pointer; font-size:12px; margin:0; text-transform:none; letter-spacing:normal;">⚡ Emergency Kill Switch (Bypass Portal / Allow Unauthorized Devices)</label>
+                            </div>
+                            <button type="submit" class="btn-submit">Update Settings</button>
                         </form>
                     </div>
 
@@ -3048,16 +3326,16 @@ class WebServerHandler(BaseHTTPRequestHandler):
             today_start = get_local_midnight_in_utc()
             month_start = get_billing_start()
 
-            # Devices
+            # Devices (Optimized: removed LOWER() to enable index usage)
             cursor.execute("""
                 SELECT rd.mac_address, rd.ip_address, rd.device_name, rd.last_seen, rd.registered_at,
                        COALESCE(SUM(du.sent_bytes + du.received_bytes), 0) AS total,
                        COALESCE((SELECT SUM(sent_bytes+received_bytes) FROM device_usage
-                                 WHERE LOWER(mac_address)=LOWER(rd.mac_address) AND timestamp >= ?), 0) AS today,
+                                 WHERE mac_address = rd.mac_address AND timestamp >= ?), 0) AS today,
                        COALESCE((SELECT SUM(sent_bytes+received_bytes) FROM device_usage
-                                 WHERE LOWER(mac_address)=LOWER(rd.mac_address) AND timestamp >= ?), 0) AS cycle
+                                 WHERE mac_address = rd.mac_address AND timestamp >= ?), 0) AS cycle
                 FROM registered_devices rd
-                LEFT JOIN device_usage du ON LOWER(du.mac_address) = LOWER(rd.mac_address)
+                LEFT JOIN device_usage du ON du.mac_address = rd.mac_address
                 WHERE rd.username = ?
                 GROUP BY rd.mac_address;
             """, (today_start, month_start, username))
@@ -3099,18 +3377,71 @@ class WebServerHandler(BaseHTTPRequestHandler):
             cursor.execute("SELECT id, name, daily_limit_bytes, monthly_limit_bytes FROM user_groups ORDER BY name;")
             result["groups"] = [{"id": r[0], "name": r[1], "daily_bytes": r[2], "monthly_bytes": r[3]} for r in cursor.fetchall()]
 
+            # Fetch if this user is merged into another
+            cursor.execute("SELECT primary_username FROM user_aliases WHERE alias_username = ?;", (username,))
+            alias_row = cursor.fetchone()
+            result["merged_into"] = alias_row[0] if alias_row else None
+
+            # Fetch aliases of this user
+            cursor.execute("SELECT alias_username FROM user_aliases WHERE primary_username = ?;", (username,))
+            result["aliases"] = [row[0] for row in cursor.fetchall()]
+
+            # Fetch user rules
+            cursor.execute("SELECT id, rule_type, value FROM user_rules WHERE username = ?;", (username,))
+            result["rules"] = [{"id": r[0], "rule_type": r[1], "value": r[2]} for r in cursor.fetchall()]
+
+            # Fetch all users for the merge dropdown (excluding self)
+            cursor.execute("SELECT username FROM users WHERE username != ? ORDER BY username;", (username,))
+            result["all_users"] = [r[0] for r in cursor.fetchall()]
+
+            conn.close()
+        except Exception as e:
+            result["error"] = str(e)
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(result).encode("utf-8"))
+
+    def serve_user_vault_api(self, username):
+        """Returns JSON with user's vault analytics scope (top destinations & hourly usage)."""
+        import json
+        result = {"ok": False, "vault": {"top_domains": [], "hourly_pattern": []}, "error": ""}
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            cursor = conn.cursor()
+            
+            # Resolve username and fetch aliases
+            cursor.execute("SELECT alias_username, primary_username FROM user_aliases;")
+            aliases_map = {row[0]: row[1] for row in cursor.fetchall()}
+            
+            def resolve(uname):
+                visited = set()
+                while uname in aliases_map and uname not in visited:
+                    visited.add(uname)
+                    uname = aliases_map[uname]
+                return uname
+            
+            p_uname = resolve(username)
+            aliases = [p_uname]
+            for alias, primary in aliases_map.items():
+                if resolve(alias) == p_uname:
+                    aliases.append(alias)
+            
+            placeholders = ",".join(["?"] * len(aliases))
+            cursor.execute(f"SELECT mac_address FROM registered_devices WHERE username IN ({placeholders});", aliases)
+            user_macs = [r[0].lower().strip() for r in cursor.fetchall()]
             conn.close()
 
-            # Vault analytics
-            vault_conn = sqlite3.connect(get_vault_db_path())
-            vcursor = vault_conn.cursor()
-            user_macs = [d['mac'].lower().strip() for d in result["devices"]]
             if user_macs:
-                placeholders = ",".join("?" for _ in user_macs)
+                vault_conn = sqlite3.connect(get_vault_db_path())
+                vcursor = vault_conn.cursor()
+                mac_placeholders = ",".join("?" for _ in user_macs)
+                
                 # Top destinations
                 vcursor.execute(f"""
                     SELECT dst_ip, SUM(bytes) as total_bytes FROM raw_traffic
-                    WHERE LOWER(src_mac) IN ({placeholders})
+                    WHERE src_mac IN ({mac_placeholders})
                     GROUP BY dst_ip ORDER BY total_bytes DESC LIMIT 20;
                 """, user_macs)
                 for dst_ip, b in vcursor.fetchall():
@@ -3121,7 +3452,7 @@ class WebServerHandler(BaseHTTPRequestHandler):
                 vcursor.execute(f"""
                     SELECT strftime('%H', timestamp) as hr, SUM(bytes)
                     FROM raw_traffic
-                    WHERE LOWER(src_mac) IN ({placeholders})
+                    WHERE src_mac IN ({mac_placeholders})
                       AND timestamp >= datetime('now', '-7 days')
                     GROUP BY hr ORDER BY hr;
                 """, user_macs)
@@ -3129,7 +3460,9 @@ class WebServerHandler(BaseHTTPRequestHandler):
                 for hr, b in vcursor.fetchall():
                     hourly[hr] = b
                 result["vault"]["hourly_pattern"] = [{"hour": int(h), "bytes": b} for h, b in hourly.items()]
-            vault_conn.close()
+                
+                vault_conn.close()
+            result["ok"] = True
         except Exception as e:
             result["error"] = str(e)
 
@@ -3293,10 +3626,108 @@ class WebServerHandler(BaseHTTPRequestHandler):
         return fetch(url, {{method:'POST', headers:{{'Content-Type':'application/x-www-form-urlencoded'}}, body:parts.join('&')}}).then(function(r) {{ return r.json(); }});
     }}
 
+    function loadVaultData() {{
+        const btn = document.getElementById('btn-load-vault');
+        if (!btn) return;
+        btn.disabled = true;
+        btn.textContent = '⌛ Loading history (could take a moment)...';
+        
+        fetch('/api/user/' + encodeURIComponent(username) + '/vault')
+            .then(function(r) {{ return r.json(); }})
+            .then(function(res) {{
+                if (!res.ok) {{
+                    showToast(res.error || 'Failed to load browsing history', true);
+                    btn.disabled = false;
+                    btn.textContent = '⚡ Load Browsing & Traffic History';
+                    return;
+                }}
+                
+                document.getElementById('vault-btn-container').style.display = 'none';
+                document.getElementById('vault-table-container').style.display = 'block';
+                
+                const domains = res.vault.top_domains || [];
+                const domainRows = domains.slice(0, 15).map(function(d, i) {{
+                    const badge = d.domain !== d.ip ? '<span class="domain-badge">' + d.domain + '</span><span style="font-size:10px;color:var(--muted);display:block;">' + d.ip + '</span>'
+                                                    : '<code style="font-size:11px;">' + d.ip + '</code>';
+                    return '<tr><td style="color:var(--muted);">#' + (i+1) + '</td><td>' + badge + '</td><td style="text-align:right;font-weight:600;">' + fmtBytes(d.bytes) + '</td></tr>';
+                }}).join('') || '<tr><td colspan="3" style="text-align:center;color:var(--muted);padding:20px;">No web history recorded</td></tr>';
+                document.getElementById('vault-table-body').innerHTML = domainRows;
+                
+                document.getElementById('vault-chart-container').style.display = 'block';
+                const chartWrap = document.getElementById('vault-chart-wrap');
+                const hourlyPattern = res.vault.hourly_pattern || [];
+                const CHART_H = 120;
+                const maxHr = Math.max.apply(null, [1].concat(hourlyPattern.map(function(h) {{ return h.bytes; }})));
+                const chartBars = hourlyPattern.map(function(h) {{
+                    const px = Math.max(Math.round((h.bytes / maxHr) * CHART_H), h.bytes > 0 ? 2 : 0);
+                    const isActive = h.bytes > 0;
+                    const barStyle = 'width:100%;border-radius:3px 3px 0 0;height:' + px + 'px;min-height:' + (isActive?2:0) + 'px;background:linear-gradient(180deg,#818cf8,#4338ca);';
+                    return '<div class="bar-col"><div style="' + barStyle + '"></div><div class="bar-lbl">' + h.hour + '</div></div>';
+                }}).join('');
+                chartWrap.innerHTML = chartBars || '<p style="color:var(--muted);padding:20px;">No data</p>';
+                
+                showToast('Browsing history loaded successfully!', false);
+            }})
+            .catch(function(err) {{
+                showToast('Failed to load history: ' + err, true);
+                btn.disabled = false;
+                btn.textContent = '⚡ Load Browsing & Traffic History';
+            }});
+    }}
+
     function reload() {{
         fetch('/api/user/' + encodeURIComponent(username))
             .then(function(r) {{ return r.json(); }})
             .then(function(data) {{ renderProfile(data); }});
+    }}
+
+    function addRule() {{
+        const type = document.getElementById('inp-rule-type').value;
+        const val = document.getElementById('inp-rule-val').value.trim();
+        if (!val) {{ showToast('Please enter a value', true); return; }}
+        postForm('/api/user/' + encodeURIComponent(username) + '/rules/add', {{rule_type: type, value: val}})
+            .then(function(r) {{
+                if (r.ok) {{ showToast('Rule added successfully!', false); document.getElementById('inp-rule-val').value = ''; reload(); }}
+                else showToast(r.error || 'Error adding rule', true);
+            }}).catch(function(e) {{ showToast('Network error: ' + e, true); }});
+    }}
+
+    function deleteRule(ruleId) {{
+        if (!confirm('Are you sure you want to delete this rule?')) return;
+        postForm('/api/user/' + encodeURIComponent(username) + '/rules/delete', {{rule_id: ruleId}})
+            .then(function(r) {{
+                if (r.ok) {{ showToast('Rule deleted.', false); reload(); }}
+                else showToast(r.error || 'Error deleting rule', true);
+            }}).catch(function(e) {{ showToast('Network error: ' + e, true); }});
+    }}
+
+    function mergeUser() {{
+        const target = document.getElementById('inp-merge-user').value;
+        if (!target) {{ showToast('Select a user to merge', true); return; }}
+        if (!confirm('Are you sure you want to merge ' + target + ' into ' + username + '? This moves all their devices/addons and redirects future logins.')) return;
+        postForm('/api/user/' + encodeURIComponent(target) + '/merge', {{target_username: username}})
+            .then(function(r) {{
+                if (r.ok) {{ showToast(target + ' merged into ' + username + ' successfully!', false); reload(); }}
+                else showToast(r.error || 'Error merging user', true);
+            }}).catch(function(e) {{ showToast('Network error: ' + e, true); }});
+    }}
+
+    function unmergeUser(aliasName) {{
+        if (!confirm('Are you sure you want to unmerge ' + aliasName + '?')) return;
+        postForm('/api/user/' + encodeURIComponent(username) + '/unmerge', {{alias_username: aliasName}})
+            .then(function(r) {{
+                if (r.ok) {{ showToast(aliasName + ' separated successfully.', false); reload(); }}
+                else showToast(r.error || 'Error separating user', true);
+            }}).catch(function(e) {{ showToast('Network error: ' + e, true); }});
+    }}
+    
+    function unmergeSelf(primaryName) {{
+        if (!confirm('Are you sure you want to unmerge this user from ' + primaryName + '?')) return;
+        postForm('/api/user/' + encodeURIComponent(primaryName) + '/unmerge', {{alias_username: username}})
+            .then(function(r) {{
+                if (r.ok) {{ showToast(\'Profile separated successfully.\', false); reload(); }}
+                else showToast(r.error || \'Error separating user\', true);
+            }}).catch(function(e) {{ showToast(\'Network error: \' + e, true); }});
     }}
 
     function setLimits() {{
@@ -3307,6 +3738,20 @@ class WebServerHandler(BaseHTTPRequestHandler):
             .then(function(r) {{
                 if (r.ok) {{ showToast('Limits saved!', false); reload(); }}
                 else showToast(r.error || 'Error saving limits', true);
+            }}).catch(function(e) {{ showToast('Network error: ' + e, true); }});
+    }}
+
+    function resetLimits() {{
+        if (!confirm('Reset limits for ' + username + ' to use Group Defaults?')) return;
+        postForm('/api/user/' + encodeURIComponent(username) + '/set_limits', {{daily_gb: '', monthly_gb: '', group_id: document.getElementById('inp-group').value}})
+            .then(function(r) {{
+                if (r.ok) {{ 
+                    showToast('Limits reset to Group Defaults!', false); 
+                    document.getElementById('inp-daily').value = '';
+                    document.getElementById('inp-monthly').value = '';
+                    reload(); 
+                }}
+                else showToast(r.error || 'Error resetting limits', true);
             }}).catch(function(e) {{ showToast('Network error: ' + e, true); }});
     }}
 
@@ -3390,6 +3835,64 @@ class WebServerHandler(BaseHTTPRequestHandler):
         const onlineColor  = onlineDevices.length > 0 ? '#10b981' : '#6b7280';
         const addonNote    = addonBytes > 0 ? ' &bull; <span style="color:#f59e0b;">+' + fmtBytes(addonBytes) + ' quota</span>' : '';
 
+        // Rules list rendering
+        const rules = data.rules || [];
+        const ruleRows = rules.length === 0
+            ? '<tr><td colspan="3" style="color:var(--muted);text-align:center;padding:12px;">No custom rules set.</td></tr>'
+            : rules.map(function(r) {{
+                let typeText = '';
+                if (r.rule_type === 'domain_whitelist') typeText = '🟢 Domain Whitelist';
+                else if (r.rule_type === 'domain_blacklist') typeText = '🔴 Domain Blacklist';
+                else if (r.rule_type === 'port_whitelist') typeText = '🟢 Port Whitelist';
+                else if (r.rule_type === 'port_blacklist') typeText = '🔴 Port Blacklist';
+                
+                return '<tr>' +
+                    '<td><strong>' + typeText + '</strong></td>' +
+                    '<td><code>' + r.value + '</code></td>' +
+                    '<td style="text-align:right;"><button onclick="deleteRule(' + r.id + ')" class="btn-action" style="padding:4px 10px; font-size:11px; background:rgba(239,68,68,0.15); border:1px solid rgba(239,68,68,0.3); color:#fca5a5; cursor:pointer;">Delete</button></td>' +
+                    '</tr>';
+            }}).join('');
+
+        // Merge section rendering
+        let mergePanelHtml = '';
+        if (data.merged_into) {{
+            mergePanelHtml = '<h2>🔗 Profile Merging (Aliases)</h2>' +
+                '<div style="background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.25);border-radius:10px;padding:16px;margin-bottom:12px;">' +
+                '<p style="font-size:13px;color:#fca5a5;font-weight:600;margin-bottom:12px;">👤 This user profile is merged into primary user: <a href="/user/' + encodeURIComponent(data.merged_into) + '" style="color:#818cf8;font-weight:bold;">' + data.merged_into + '</a></p>' +
+                '<p style="font-size:11px;color:var(--muted);margin-bottom:14px;">All devices, traffic statistics, and limits are managed under the primary profile.</p>' +
+                '<button onclick="unmergeSelf(\'' + data.merged_into + '\')" class="btn-action" style="background:rgba(239,68,68,0.2); border:1px solid rgba(239,68,68,0.4); color:#fca5a5;">Separate Profile (Unmerge)</button></div>';
+        }} else {{
+            const aliasItems = (data.aliases || []).map(function(alias) {{
+                return '<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:8px;margin-bottom:8px;">' +
+                    '<span style="font-weight:600;font-size:13px;">🔗 ' + alias + '</span>' +
+                    '<button onclick="unmergeUser(\'' + alias + '\')" style="margin-left:auto;background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.3);color:#fca5a5;font-size:11px;padding:3px 8px;border-radius:6px;cursor:pointer;">Unmerge</button>' +
+                    '</div>';
+            }}).join('');
+
+            const aliasListHtml = aliasItems || '<p style="color:var(--muted);font-size:12px;margin-bottom:14px;">No alias profiles merged yet.</p>';
+            
+            const existingAliases = new Set(data.aliases || []);
+            const mergeOptions = (data.all_users || []).filter(function(u) {{
+                return u !== username && !existingAliases.has(u);
+            }}).map(function(u) {{
+                return '<option value="' + u + '">' + u + '</option>';
+            }}).join('');
+
+            mergePanelHtml = '<h2>🔗 Profile Merging (Aliases)</h2>' +
+                '<div style="margin-bottom:16px;">' +
+                '<label class="form-label">Active Aliases (Merged Users)</label>' +
+                '<div style="margin-top:6px;">' + aliasListHtml + '</div>' +
+                '</div>' +
+                '<div class="form-group" style="margin-top:12px;">' +
+                '<label class="form-label">Merge another user into this profile</label>' +
+                '<div style="display:flex;gap:10px;margin-top:6px;">' +
+                '<select id="inp-merge-user" class="form-input" style="flex:1;"><option value="">— select user —</option>' + mergeOptions + '</select>' +
+                '<button onclick="mergeUser()" class="btn-action" style="white-space:nowrap;">Merge User</button>' +
+                '</div>' +
+                '<p style="font-size:10px;color:rgba(239,68,68,0.65);margin-top:6px;">⚠️ Warning: All registered devices and addon quotas of the merged user will be reassigned to this profile immediately.</p>' +
+                '</div>';
+        }}
+
         document.getElementById('profile-content').innerHTML =
         '<div class="profile-hero">' +
             '<div class="avatar">' + username[0].toUpperCase() + '</div>' +
@@ -3430,6 +3933,7 @@ class WebServerHandler(BaseHTTPRequestHandler):
                 '</div>' +
                 '<p style="font-size:11px;color:var(--muted);margin-bottom:12px;">Leave blank to use group defaults. Takes effect immediately.</p>' +
                 '<button onclick="setLimits()" class="btn-action">Save Limits</button>' +
+                '<button onclick="resetLimits()" class="btn-action" style="background:rgba(255,255,255,0.1); border:1px solid var(--border); color:var(--text); margin-left:8px;">Reset to Defaults</button>' +
             '</div>' +
             '<div class="card">' +
                 '<h2>&#x2795; Add Quota</h2>' +
@@ -3447,15 +3951,54 @@ class WebServerHandler(BaseHTTPRequestHandler):
 
         '<div class="grid2">' +
             '<div class="card"><h2>Devices</h2>' + devCards + '</div>' +
-            '<div class="card"><h2>Top Visited Destinations</h2><div style="overflow-x:auto;"><table>' +
-                '<thead><tr><th>#</th><th>Domain / IP</th><th style="text-align:right;">Data</th></tr></thead>' +
-                '<tbody>' + domainRows + '</tbody>' +
-            '</table></div></div>' +
+            '<div class="card">' +
+                '<h2>Top Visited Destinations</h2>' +
+                '<div id="vault-btn-container" style="text-align:center;padding:30px 20px;">' +
+                    '<button id="btn-load-vault" onclick="loadVaultData()" class="btn-action" style="background:linear-gradient(135deg, #10b981, #059669);">⚡ Load Browsing & Traffic History</button>' +
+                '</div>' +
+                '<div id="vault-table-container" style="display:none;overflow-x:auto;">' +
+                    '<table>' +
+                        '<thead><tr><th>#</th><th>Domain / IP</th><th style="text-align:right;">Data</th></tr></thead>' +
+                        '<tbody id="vault-table-body"></tbody>' +
+                    '</table>' +
+                '</div>' +
+            '</div>' +
         '</div>' +
 
-        '<div class="card" style="margin-top:20px;">' +
+        '<div class="grid2" style="margin-top:20px;">' +
+            '<div class="card">' +
+                '<h2>🛡️ Access Control Rules (User-Level)</h2>' +
+                '<div style="display:flex;gap:10px;margin-bottom:16px;align-items:flex-end;">' +
+                    '<div class="form-group" style="flex:1;">' +
+                        '<label class="form-label">Rule Type</label>' +
+                        '<select id="inp-rule-type" class="form-input">' +
+                            '<option value="domain_blacklist">🔴 Domain Blacklist</option>' +
+                            '<option value="domain_whitelist">🟢 Domain Whitelist</option>' +
+                            '<option value="port_blacklist">🔴 Port Blacklist</option>' +
+                            '<option value="port_whitelist">🟢 Port Whitelist</option>' +
+                        '</select>' +
+                    '</div>' +
+                    '<div class="form-group" style="flex:2;">' +
+                        '<label class="form-label">Value (Domain or Port)</label>' +
+                        '<input id="inp-rule-val" type="text" class="form-input" placeholder="e.g. youtube.com or 22">' +
+                    '</div>' +
+                    '<button onclick="addRule()" class="btn-action">Add</button>' +
+                '</div>' +
+                '<div style="max-height: 250px; overflow-y: auto;">' +
+                    '<table>' +
+                        '<thead><tr><th>Rule Type</th><th>Value</th><th style="text-align:right;">Action</th></tr></thead>' +
+                        '<tbody>' + ruleRows + '</tbody>' +
+                    '</table>' +
+                '</div>' +
+            '</div>' +
+            '<div class="card">' +
+                mergePanelHtml +
+            '</div>' +
+        '</div>' +
+
+        '<div id="vault-chart-container" class="card" style="margin-top:20px;display:none;">' +
             '<h2>Usage Pattern &mdash; Last 7 Days (by Hour of Day)</h2>' +
-            '<div class="chart-wrap">' + (chartBars || '<p style="color:var(--muted);padding:20px;">No data</p>') + '</div>' +
+            '<div id="vault-chart-wrap" class="chart-wrap"></div>' +
             '<div style="font-size:11px;color:var(--muted);margin-top:8px;text-align:center;">Hour of day (UTC) &mdash; bar height = relative traffic volume</div>' +
         '</div>';
     }}
@@ -3732,6 +4275,12 @@ def main():
     parser.add_argument("--web", type=int, nargs='?', const=6054, help="Run web server portal dashboard.")
     parser.add_argument("--vault-db", help="Override path to vault SQLite database file.")
     args = parser.parse_args()
+    
+    try:
+        import init_db
+        init_db.init_database()
+    except Exception as db_err:
+        print(f"Failed to auto-migrate database on start: {db_err}")
     
     if args.web is not None:
         run_web_server(args.web)

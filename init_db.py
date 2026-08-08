@@ -106,6 +106,7 @@ def init_database():
     );
     """)
     cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('global_pool_bytes', '1073741824000');")
+    cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('bypass_portal', 'false');")
     
     # 4. Hourly Bandwidth Usage Table
     cursor.execute("""
@@ -157,6 +158,27 @@ def init_database():
     except Exception as e:
         print(f"[db] Server auto-registration warning: {e}")
 
+    # 5. User Aliases Table (For merging users)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS user_aliases (
+        alias_username TEXT PRIMARY KEY,
+        primary_username TEXT NOT NULL,
+        FOREIGN KEY (alias_username) REFERENCES users(username) ON DELETE CASCADE,
+        FOREIGN KEY (primary_username) REFERENCES users(username) ON DELETE CASCADE
+    );
+    """)
+
+    # 6. User Rules Table (For whitelists and blacklists)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS user_rules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL,
+        rule_type TEXT NOT NULL, -- 'domain_whitelist', 'domain_blacklist', 'port_whitelist', 'port_blacklist'
+        value TEXT NOT NULL,
+        FOREIGN KEY (username) REFERENCES users(username) ON DELETE CASCADE
+    );
+    """)
+
     conn.commit()
     conn.close()
     
@@ -175,6 +197,8 @@ def init_database():
             bytes INTEGER
         );
         """)
+        vault_cursor.execute("CREATE INDEX IF NOT EXISTS idx_raw_traffic_mac ON raw_traffic(src_mac);")
+        vault_cursor.execute("CREATE INDEX IF NOT EXISTS idx_raw_traffic_ts ON raw_traffic(timestamp);")
         vault_conn.commit()
         vault_conn.close()
         print("[db] Vault database initialized successfully.")

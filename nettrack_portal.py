@@ -10,6 +10,35 @@ DB_PATH = "/var/lib/nettrack/nettrack.db"
 PORT = 6054
 SERVER_IP = "192.168.1.100"
 
+cached_domain_ips = {} # { domain: set(ips) }
+
+def domain_resolver_loop():
+    global cached_domain_ips
+    import socket
+    while True:
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            cursor = conn.cursor()
+            cursor.execute("SELECT DISTINCT value FROM user_rules WHERE rule_type IN ('domain_whitelist', 'domain_blacklist');")
+            domains = [r[0] for r in cursor.fetchall()]
+            conn.close()
+            
+            new_cache = {}
+            for domain in domains:
+                ips = set()
+                try:
+                    addr_info = socket.getaddrinfo(domain, None, socket.AF_INET)
+                    for item in addr_info:
+                        ips.add(item[4][0])
+                except Exception:
+                    if domain in cached_domain_ips:
+                        ips = cached_domain_ips[domain]
+                new_cache[domain] = ips
+            cached_domain_ips = new_cache
+        except Exception as e:
+            print(f"[portal] Error in domain resolver: {e}", flush=True)
+        time.sleep(60)
+
 def get_primary_interface():
     try:
         res = subprocess.run("ip -o -4 route show default", shell=True, capture_output=True, text=True)
@@ -27,6 +56,17 @@ def run_cmd(cmd):
         subprocess.run(cmd, shell=True, check=True, capture_output=True)
         return True
     except Exception as e:
+        return False
+
+def get_bypass_portal_setting():
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute("SELECT value FROM settings WHERE key = 'bypass_portal';")
+        row = cursor.fetchone()
+        conn.close()
+        return row and row[0] == 'true'
+    except Exception:
         return False
 
 def init_firewall():
@@ -75,8 +115,11 @@ def init_firewall():
     # Allow local server portal page access
     run_cmd(f"iptables -A NETTRACK-PORTAL -d {SERVER_IP} -p tcp --dport {PORT} -j ACCEPT")
     
-    # Block other internet forwarding by default
-    run_cmd("iptables -A NETTRACK-PORTAL -j DROP")
+    # Block or allow other internet forwarding
+    if get_bypass_portal_setting():
+        run_cmd("iptables -A NETTRACK-PORTAL -j ACCEPT")
+    else:
+        run_cmd("iptables -A NETTRACK-PORTAL -j DROP")
 
 last_allowed_ips = set()
 
@@ -211,12 +254,12 @@ def get_effective_user_limits():
         print(f"[portal] Error calculating effective limits: {e}")
         return {}
 
+force_sync_flag = False
+
 def update_allowed_ips():
-    global last_allowed_ips
+    global last_allowed_ips, force_sync_flag
     import datetime
     try:
-        effective_monthly_limits = get_effective_user_limits()
-        
         conn = sqlite3.connect(DB_PATH)
         cursor = conn.cursor()
         
@@ -224,87 +267,263 @@ def update_allowed_ips():
         cursor.execute("DELETE FROM quota_bypasses WHERE bypassed_at < datetime('now', '-1 day');")
         conn.commit()
         
+        # Load aliases
+        cursor.execute("SELECT alias_username, primary_username FROM user_aliases;")
+        aliases_map = {row[0]: row[1] for row in cursor.fetchall()}
+        
+        def resolve(uname):
+            visited = set()
+            while uname in aliases_map and uname not in visited:
+                visited.add(uname)
+                uname = aliases_map[uname]
+            return uname
+
+        # Load users
+        cursor.execute("SELECT username, group_id, daily_limit_bytes, monthly_limit_bytes FROM users;")
+        users_info = {row[0]: {'group_id': row[1], 'daily_limit': row[2], 'monthly_limit': row[3]} for row in cursor.fetchall()}
+
+        # Load groups
+        cursor.execute("SELECT id, daily_limit_bytes, monthly_limit_bytes FROM user_groups;")
+        groups_info = {row[0]: {'daily_limit': row[1], 'monthly_limit': row[2]} for row in cursor.fetchall()}
+
+        # Load user rules
+        cursor.execute("SELECT username, rule_type, value FROM user_rules;")
+        user_rules_map = {}
+        for uname, rtype, val in cursor.fetchall():
+            p_uname = resolve(uname)
+            if p_uname not in user_rules_map:
+                user_rules_map[p_uname] = []
+            user_rules_map[p_uname].append((rtype, val))
+
+        # Load addons
+        cursor.execute("SELECT username, SUM(addon_bytes) FROM user_addons GROUP BY username;")
+        user_addons = {}
+        for uname, addons in cursor.fetchall():
+            p_uname = resolve(uname)
+            user_addons[p_uname] = user_addons.get(p_uname, 0) + addons
+
         today_start = get_local_midnight_in_utc()
         month_start = get_billing_start()
-        
-        # Get all registered devices along with their username's aggregated usage and daily limits
+
+        # Load bypasses
+        cursor.execute("SELECT LOWER(mac_address) FROM quota_bypasses;")
+        bypassed_macs = {row[0] for row in cursor.fetchall()}
+
+        # Load device daily usage grouped by username
         cursor.execute("""
-            SELECT 
-                rd.ip_address,
-                rd.username,
-                COALESCE(u.daily_limit_bytes, ug.daily_limit_bytes) AS d_limit,
-                COALESCE((
-                    SELECT SUM(du.sent_bytes + du.received_bytes) 
-                    FROM device_usage du 
-                    WHERE LOWER(du.mac_address) IN (
-                        SELECT LOWER(mac_address) 
-                        FROM registered_devices 
-                        WHERE LOWER(username) = LOWER(rd.username)
-                    ) AND du.timestamp >= ?
-                ), 0) AS d_used,
-                COALESCE((
-                    SELECT SUM(du.sent_bytes + du.received_bytes) 
-                    FROM device_usage du 
-                    WHERE LOWER(du.mac_address) IN (
-                        SELECT LOWER(mac_address) 
-                        FROM registered_devices 
-                        WHERE LOWER(username) = LOWER(rd.username)
-                    ) AND du.timestamp >= ?
-                ), 0) AS m_used,
-                EXISTS(SELECT 1 FROM quota_bypasses WHERE LOWER(mac_address) = LOWER(rd.mac_address)) AS warning_bypassed
-            FROM registered_devices rd
-            JOIN users u ON rd.username = u.username
-            LEFT JOIN user_groups ug ON u.group_id = ug.id;
-        """, (today_start, month_start))
-        
-        current_ips = set()
-        for ip, username, d_limit, d_used, m_used, warning_bypassed in cursor.fetchall():
-            m_limit = effective_monthly_limits.get(username)
-            # If no limit is set (NULL or 0/None), they are unlimited.
-            # Otherwise:
-            # 1. 100% block if usage exceeds limit.
-            # 2. 80% warning block if usage exceeds 80% of limit and they haven't bypassed it.
-            
-            daily_ok = True
-            if d_limit is not None and d_limit > 0:
-                if d_used >= d_limit:
-                    daily_ok = False
-                elif d_used >= d_limit * 0.8:
-                    daily_ok = bool(warning_bypassed)
-            
-            monthly_ok = True
-            if m_limit is not None and m_limit > 0:
-                if m_used >= m_limit:
-                    monthly_ok = False
-                elif m_used >= m_limit * 0.8:
-                    monthly_ok = bool(warning_bypassed)
-            
-            if daily_ok and monthly_ok:
-                current_ips.add(ip)
-                
+            SELECT rd.username, SUM(du.sent_bytes + du.received_bytes)
+            FROM device_usage du
+            JOIN registered_devices rd ON LOWER(du.mac_address) = LOWER(rd.mac_address)
+            WHERE du.timestamp >= ?
+            GROUP BY rd.username;
+        """, (today_start,))
+        user_daily_usage = {}
+        for uname, bytes_used in cursor.fetchall():
+            p_uname = resolve(uname)
+            user_daily_usage[p_uname] = user_daily_usage.get(p_uname, 0) + bytes_used
+
+        # Load device monthly usage grouped by username
+        cursor.execute("""
+            SELECT rd.username, SUM(du.sent_bytes + du.received_bytes)
+            FROM device_usage du
+            JOIN registered_devices rd ON LOWER(du.mac_address) = LOWER(rd.mac_address)
+            WHERE du.timestamp >= ?
+            GROUP BY rd.username;
+        """, (month_start,))
+        user_monthly_usage = {}
+        for uname, bytes_used in cursor.fetchall():
+            p_uname = resolve(uname)
+            user_monthly_usage[p_uname] = user_monthly_usage.get(p_uname, 0) + bytes_used
+
+        # Calculate group-level usage
+        group_daily_usage = {}
+        for p_uname, bytes_used in user_daily_usage.items():
+            uinfo = users_info.get(p_uname, {})
+            gid = uinfo.get('group_id')
+            if gid is not None:
+                group_daily_usage[gid] = group_daily_usage.get(gid, 0) + bytes_used
+
+        group_monthly_usage = {}
+        for p_uname, bytes_used in user_monthly_usage.items():
+            uinfo = users_info.get(p_uname, {})
+            gid = uinfo.get('group_id')
+            if gid is not None:
+                group_monthly_usage[gid] = group_monthly_usage.get(gid, 0) + bytes_used
+
+        # Load registered devices
+        cursor.execute("SELECT ip_address, mac_address, username FROM registered_devices;")
+        devices = cursor.fetchall()
         conn.close()
+
     except Exception as e:
         print(f"[portal] DB read error: {e}", file=sys.stderr, flush=True)
         return
+
+    current_ips = set()
+    devices_status = []
+    
+    for ip, mac, username in devices:
+        p_uname = resolve(username)
+        if p_uname and p_uname.lower() == "ghassan":
+            current_ips.add(ip)
+            devices_status.append((ip, mac, p_uname, True, True))
+            continue
+            
+        uinfo = users_info.get(p_uname)
+        if not uinfo:
+            current_ips.add(ip)
+            devices_status.append((ip, mac, p_uname, True, True))
+            continue
+            
+        gid = uinfo['group_id']
+        user_d_limit = uinfo['daily_limit']
+        user_m_limit = uinfo['monthly_limit']
         
-    if current_ips == last_allowed_ips:
+        ginfo = groups_info.get(gid) if gid is not None else None
+        group_d_limit = ginfo['daily_limit'] if ginfo else None
+        group_m_limit = ginfo['monthly_limit'] if ginfo else None
+        
+        user_d_used = user_daily_usage.get(p_uname, 0)
+        user_m_used = user_monthly_usage.get(p_uname, 0)
+        
+        warning_bypassed = mac.lower().strip() in bypassed_macs
+        
+        daily_ok = True
+        if user_d_limit is not None and user_d_limit > 0:
+            if user_d_used >= user_d_limit:
+                daily_ok = False
+            elif user_d_used >= user_d_limit * 0.8:
+                daily_ok = warning_bypassed
+        elif group_d_limit is not None and group_d_limit > 0:
+            g_used = group_daily_usage.get(gid, 0)
+            if g_used >= group_d_limit:
+                daily_ok = False
+            elif g_used >= group_d_limit * 0.8:
+                daily_ok = warning_bypassed
+                
+        monthly_ok = True
+        if user_m_limit is not None and user_m_limit > 0:
+            u_addons = user_addons.get(p_uname, 0)
+            user_m_limit_with_addons = user_m_limit + u_addons
+            if user_m_used >= user_m_limit_with_addons:
+                monthly_ok = False
+            elif user_m_used >= user_m_limit_with_addons * 0.8:
+                monthly_ok = warning_bypassed
+        elif group_m_limit is not None and group_m_limit > 0:
+            g_used = group_monthly_usage.get(gid, 0)
+            if g_used >= group_m_limit:
+                monthly_ok = False
+            elif g_used >= group_m_limit * 0.8:
+                monthly_ok = warning_bypassed
+                
+        if daily_ok and monthly_ok:
+            current_ips.add(ip)
+        devices_status.append((ip, mac, p_uname, daily_ok, monthly_ok))
+
+    if current_ips == last_allowed_ips and not force_sync_flag:
         return
-        
+
+    force_sync_flag = False
     print(f"[portal] Syncing firewall rules. Allowed IPs: {current_ips}", flush=True)
     
     # Clean Allow and NAT-redirect chains
     run_cmd("iptables -F NETTRACK-PORTAL-ALLOW 2>/dev/null")
     run_cmd("iptables -t nat -F NETTRACK-PORTAL-NAT 2>/dev/null")
     
-    # Re-apply allow rules
-    for ip in sorted(current_ips):
-        run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -j ACCEPT")
-        run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -j ACCEPT")
-        run_cmd(f"iptables -t nat -A NETTRACK-PORTAL-NAT -s {ip} -j RETURN")
+    # Re-apply allow rules with user-level whitelists/blacklists
+    for ip, mac, p_uname, daily_ok, monthly_ok in devices_status:
+        if not (daily_ok and monthly_ok):
+            continue
+            
+        rules = user_rules_map.get(p_uname, [])
+        domain_whitelists = [r[1] for r in rules if r[0] == 'domain_whitelist']
+        domain_blacklists = [r[1] for r in rules if r[0] == 'domain_blacklist']
+        port_whitelists = [r[1] for r in rules if r[0] == 'port_whitelist']
+        port_blacklists = [r[1] for r in rules if r[0] == 'port_blacklist']
         
-    # Block & Redirect HTTP to Portal Webpage for unregistered
-    run_cmd(f"iptables -t nat -A NETTRACK-PORTAL-NAT -d {SERVER_IP} -j RETURN")
-    run_cmd(f"iptables -t nat -A NETTRACK-PORTAL-NAT -p tcp --dport 80 -j DNAT --to-destination {SERVER_IP}:{PORT}")
+        has_rules = (domain_whitelists or domain_blacklists or port_whitelists or port_blacklists)
+        
+        if not has_rules:
+            run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -j ACCEPT")
+            run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -j ACCEPT")
+            run_cmd(f"iptables -t nat -A NETTRACK-PORTAL-NAT -s {ip} -j RETURN")
+        else:
+            # Allow DNS (port 53)
+            run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -p udp --dport 53 -j ACCEPT")
+            run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -p udp --sport 53 -j ACCEPT")
+            run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -p tcp --dport 53 -j ACCEPT")
+            run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -p tcp --sport 53 -j ACCEPT")
+            
+            # Allow Portal Page
+            run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -d {SERVER_IP} -p tcp --dport {PORT} -j ACCEPT")
+            run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -s {SERVER_IP} -p tcp --sport {PORT} -j ACCEPT")
+            
+            # Allow DHCP
+            run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -p udp --sport 68 --dport 67 -j ACCEPT")
+            run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -p udp --sport 67 --dport 68 -j ACCEPT")
+            
+            run_cmd(f"iptables -t nat -A NETTRACK-PORTAL-NAT -s {ip} -j RETURN")
+            
+            # Apply blacklists
+            for port in port_blacklists:
+                run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -p tcp --dport {port} -j DROP")
+                run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -p tcp --sport {port} -j DROP")
+                run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -p udp --dport {port} -j DROP")
+                run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -p udp --sport {port} -j DROP")
+                
+            for domain in domain_blacklists:
+                dips = cached_domain_ips.get(domain, [])
+                for dip in dips:
+                    run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -d {dip} -j DROP")
+                    run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -s {dip} -j DROP")
+            
+            # Apply whitelists
+            if domain_whitelists and port_whitelists:
+                for domain in domain_whitelists:
+                    dips = cached_domain_ips.get(domain, [])
+                    for dip in dips:
+                        for port in port_whitelists:
+                            run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -d {dip} -p tcp --dport {port} -j ACCEPT")
+                            run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -s {dip} -p tcp --sport {port} -j ACCEPT")
+                            run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -d {dip} -p udp --dport {port} -j ACCEPT")
+                            run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -s {dip} -p udp --sport {port} -j ACCEPT")
+                run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -j DROP")
+                run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -j DROP")
+                
+            elif domain_whitelists:
+                for domain in domain_whitelists:
+                    dips = cached_domain_ips.get(domain, [])
+                    for dip in dips:
+                        run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -d {dip} -j ACCEPT")
+                        run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -s {dip} -j ACCEPT")
+                run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -j DROP")
+                run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -j DROP")
+                
+            elif port_whitelists:
+                for port in port_whitelists:
+                    run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -p tcp --dport {port} -j ACCEPT")
+                    run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -p tcp --sport {port} -j ACCEPT")
+                    run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -p udp --dport {port} -j ACCEPT")
+                    run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -p udp --sport {port} -j ACCEPT")
+                run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -j DROP")
+                run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -j DROP")
+            else:
+                # Only blacklists were present, so allow everything else
+                run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -s {ip} -j ACCEPT")
+                run_cmd(f"iptables -A NETTRACK-PORTAL-ALLOW -d {ip} -j ACCEPT")
+                
+    # Re-apply redirect HTTP rule for unregistered
+    if not get_bypass_portal_setting():
+        run_cmd(f"iptables -t nat -A NETTRACK-PORTAL-NAT -d {SERVER_IP} -j RETURN")
+        run_cmd(f"iptables -t nat -A NETTRACK-PORTAL-NAT -p tcp --dport 80 -j DNAT --to-destination {SERVER_IP}:{PORT}")
+
+    # Ensure final rule in NETTRACK-PORTAL matches setting
+    run_cmd("iptables -D NETTRACK-PORTAL -j ACCEPT 2>/dev/null")
+    run_cmd("iptables -D NETTRACK-PORTAL -j DROP 2>/dev/null")
+    if get_bypass_portal_setting():
+        run_cmd("iptables -A NETTRACK-PORTAL -j ACCEPT")
+    else:
+        run_cmd("iptables -A NETTRACK-PORTAL -j DROP")
     
     last_allowed_ips = current_ips
 
@@ -331,11 +550,17 @@ def main():
         import init_db
         init_db.init_database()
         
+    # Start domain resolver background thread
+    import threading
+    threading.Thread(target=domain_resolver_loop, daemon=True).start()
+        
     init_firewall()
     
     # Register SIGUSR1 handler for immediate updates
     def handle_sigusr1(signum, frame):
+        global force_sync_flag
         print("[portal] Received SIGUSR1. Syncing rules immediately...", flush=True)
+        force_sync_flag = True
         update_allowed_ips()
         
     signal.signal(signal.SIGUSR1, handle_sigusr1)

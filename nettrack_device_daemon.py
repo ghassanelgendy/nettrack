@@ -187,6 +187,8 @@ def init_vault_db():
             bytes INTEGER
         );
         """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_raw_traffic_mac ON raw_traffic(src_mac);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_raw_traffic_ts ON raw_traffic(timestamp);")
         conn.commit()
         conn.close()
     except Exception as e:
