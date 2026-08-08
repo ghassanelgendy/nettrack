@@ -32,7 +32,7 @@ interface=$IFACE
 dhcp-authoritative
 # Disable pinging IPs before offering them (prevents client connection timeouts)
 no-ping
-dhcp-range=192.168.1.101,192.168.1.250,255.255.255.0,2m
+dhcp-range=192.168.1.101,192.168.1.250,255.255.255.0,12h
 # Explicitly set gateway (option 3) to NetTrack
 dhcp-option=3,192.168.1.100
 # Set DNS (option 6) to resolvers

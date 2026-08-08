@@ -122,7 +122,7 @@ def write_static_lease(mac, ip, hostname):
         unique_hostname = f"{hostname}-{mac_tail}"
 
     # 4. Build the new line
-    new_line = f'dhcp-host={mac},{ip},{unique_hostname},infinite'
+    new_line = f'dhcp-host={mac},{ip},{unique_hostname},12h'
     new_lines = existing_lines + [new_line]
 
     # 5. Write to a temp file and validate with dnsmasq --test
